@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import enum
 import time
+from collections.abc import Callable
 
 
 class ServerStatus(str, enum.Enum):
@@ -19,12 +20,18 @@ class StatusManager:
 
     State machine:
         READY → WAITING_EDITS_FINISHED  (via edits_start)
-        WAITING_EDITS_FINISHED → BUSY   (via edits_finished, starts builds+tests)
+        WAITING_EDITS_FINISHED → READY  (via edits_finished; lock cleared)
+        READY → BUSY                    (when a build or test run actually starts)
         BUSY → READY                    (when all work completes)
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        on_change: Callable[[dict[str, object]], None] | None = None,
+    ) -> None:
+        self._on_change = on_change
         self._status = ServerStatus.READY
+        self._work_refcount = 0
         self._last_build_output: str | None = None
         self._last_build_exit_code: int | None = None
         self._last_build_time: float | None = None
@@ -33,16 +40,42 @@ class StatusManager:
         self._last_test_failed: int | None = None
         self._last_test_time: float | None = None
 
+    def _notify(self) -> None:
+        if self._on_change is not None:
+            self._on_change(self.workspace_status())
+
     @property
     def status(self) -> ServerStatus:
         return self._status
 
     def set_status(self, status: ServerStatus) -> None:
         self._status = status
+        self._notify()
 
     def is_accepting_work(self) -> bool:
-        """Whether new builds/tests can be started."""
-        return self._status == ServerStatus.READY
+        """Whether new builds/tests can be started (blocked during edits lock)."""
+        return self._status != ServerStatus.WAITING_EDITS_FINISHED
+
+    def begin_work(self) -> None:
+        """Mark a build or test run as started."""
+        self._work_refcount += 1
+        if self._status == ServerStatus.READY:
+            self._status = ServerStatus.BUSY
+        self._notify()
+
+    def end_work(self) -> None:
+        """Mark a build or test run as finished; may transition BUSY → READY."""
+        self._work_refcount = max(0, self._work_refcount - 1)
+        if self._work_refcount == 0 and self._status == ServerStatus.BUSY:
+            self._status = ServerStatus.READY
+        self._notify()
+
+    def reconcile_busy_state(self) -> None:
+        """If BUSY but no work is active, return to READY (e.g. empty automation)."""
+        if self._work_refcount <= 0 and self._status == ServerStatus.BUSY:
+            self._work_refcount = 0
+            self._status = ServerStatus.READY
+        self._notify()
 
     # -- Build result tracking --
 
@@ -52,6 +85,7 @@ class StatusManager:
         self._last_build_output = output
         self._last_build_exit_code = exit_code
         self._last_build_time = timestamp or time.time()
+        self._notify()
 
     # -- Test result tracking --
 
@@ -66,6 +100,7 @@ class StatusManager:
         self._last_test_passed = passed
         self._last_test_failed = failed
         self._last_test_time = timestamp or time.time()
+        self._notify()
 
     # -- Workspace status snapshot --
 

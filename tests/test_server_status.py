@@ -19,10 +19,20 @@ class TestStatusManager:
         mgr = StatusManager()
         assert mgr.is_accepting_work() is True
 
-    def test_is_not_accepting_work_when_busy(self) -> None:
+    def test_is_accepting_work_when_busy(self) -> None:
         mgr = StatusManager()
         mgr.set_status(ServerStatus.BUSY)
-        assert mgr.is_accepting_work() is False
+        assert mgr.is_accepting_work() is True
+
+    def test_begin_end_work_refcount(self) -> None:
+        mgr = StatusManager()
+        mgr.begin_work()
+        assert mgr.status == ServerStatus.BUSY
+        mgr.begin_work()
+        mgr.end_work()
+        assert mgr.status == ServerStatus.BUSY
+        mgr.end_work()
+        assert mgr.status == ServerStatus.READY
 
     def test_is_not_accepting_work_when_waiting(self) -> None:
         mgr = StatusManager()
@@ -67,3 +77,15 @@ class TestStatusManager:
         assert status["server_status"] == "busy"
         assert status["last_build"]["exit_code"] == 1
         assert status["last_tests"]["failed"] == 3
+
+    def test_on_change_called_on_mutations(self) -> None:
+        seen: list[dict[str, object]] = []
+
+        def cb(s: dict[str, object]) -> None:
+            seen.append(dict(s))
+
+        mgr = StatusManager(on_change=cb)
+        mgr.set_status(ServerStatus.BUSY)
+        mgr.record_build_result("x", 0)
+        assert len(seen) >= 2
+        assert seen[-1]["last_build"] is not None

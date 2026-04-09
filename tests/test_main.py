@@ -1,9 +1,10 @@
 """Tests for the FastMCP application setup."""
 
 import asyncio
+from pathlib import Path
 
 from squire_mcp.config import SquireConfig
-from squire_mcp.main import create_app, create_dashboard_http_app
+from squire_mcp.main import _ACTIVATE_PROJECT_GUIDE, create_app, create_dashboard_http_app
 
 
 class TestCreateApp:
@@ -23,6 +24,8 @@ class TestCreateApp:
             "edits_start",
             "edits_finished",
             "workspace_status",
+            "initialize_project",
+            "activate_project",
             # Build
             "trigger_build",
             "get_build_status",
@@ -41,6 +44,36 @@ class TestCreateApp:
         ]
         for name in expected:
             assert name in tool_names, f"Missing tool: {name}"
+
+    def test_activate_project_guide_mentions_core_tools(self) -> None:
+        assert "edits_start" in _ACTIVATE_PROJECT_GUIDE
+        assert "initialize_project" in _ACTIVATE_PROJECT_GUIDE
+        assert "workspace_status" in _ACTIVATE_PROJECT_GUIDE
+
+    def test_initialize_project_uses_startup_cwd_not_call_time_cwd(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """initialize_project writes under the cwd at create_app(), not cwd when invoked."""
+
+        nested = tmp_path / "nested"
+        nested.mkdir()
+        monkeypatch.chdir(tmp_path)
+        app = create_app(SquireConfig())
+        monkeypatch.chdir(nested)
+
+        async def _call():
+            return await app.call_tool("initialize_project", {})
+
+        raw = asyncio.run(_call())
+        blocks, _meta = raw
+        text = blocks[0].text if blocks else ""
+        yml_at_root = tmp_path / "squire_config.yml"
+        yml_in_nested = nested / "squire_config.yml"
+        assert yml_at_root.is_file(), text
+        assert not yml_in_nested.exists()
+        assert "workspace directory" in text
+        assert str(tmp_path) not in text
+        assert str(nested) not in text
 
     def test_resources_are_registered(self) -> None:
         app = create_app(SquireConfig())

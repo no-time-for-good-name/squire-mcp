@@ -1,5 +1,8 @@
 # Squire MCP — Full Configuration Example
 
+# Stable id for the shared daemon dashboard (optional; set for multi-workspace UI)
+workspace_slug: my-app
+
 # Builds that Squire can monitor and trigger
 builds:
   - name: production
@@ -48,3 +51,8 @@ managed_processes:
     working_dir: "."
     auto_restart: true
     port: 3000
+
+# After the agent calls edits_finished: optionally run all configured tests and/or builds
+on_edits_finished:
+  run_tests: true
+  run_builds: false

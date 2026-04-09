@@ -1,5 +1,7 @@
 # Squire MCP — squire-mcp workspace (Python package)
 
+workspace_slug: squire-mcp
+
 builds:
   - name: lint
     command: ["uv", "run", "ruff", "check", "."]

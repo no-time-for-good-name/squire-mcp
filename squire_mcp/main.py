@@ -3,21 +3,63 @@
 import asyncio
 import os
 import sys
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from pathlib import Path
+from collections.abc import AsyncIterator, Coroutine
+from contextlib import asynccontextmanager, suppress
+from typing import Any
 
 import yaml
 from mcp.server.fastmcp import FastMCP
 from starlette.applications import Starlette
 from starlette.routing import Mount
 
-from squire_mcp.config import SquireConfig
+from squire_mcp.config import SquireConfig, initialize_squire_config_yml
 from squire_mcp.core import BuildMonitor, HealthChecker, ProcessManager, TestRunner
+from squire_mcp.daemon_client import DaemonHttpClient
+from squire_mcp.daemon_lifecycle import ensure_daemon_running, resolve_daemon_endpoint
 from squire_mcp.dashboard import create_dashboard_app
 from squire_mcp.server_status import ServerStatus, StatusManager
 
 DASHBOARD_HOST = "127.0.0.1"
 DASHBOARD_PORT = 8199
+
+_ACTIVATE_PROJECT_GUIDE = """\
+Squire MCP — suggested agent workflow
+
+1. **Project setup**
+   - Configuration is read only from `squire_config.yaml` or `squire_config.yml` in the \
+IDE workspace folder (fixed when the MCP server started), not from parent directories.
+   - If the repo has no config file yet, call `initialize_project` to create an empty \
+`squire_config.yml` in the IDE workspace folder (fixed when the MCP server process \
+started), then edit it to add builds, tests, \
+and health checks. Restart or reload the MCP server after changing config if your client \
+does not pick up changes automatically.
+
+2. **Edit coordination**
+   - Call `edits_start` before large or risky edits so running builds/tests are stopped.
+   - Call `edits_finished` when done; optional `on_edits_finished` automation may run builds \
+or tests afterward.
+
+3. **Status**
+   - Use `workspace_status` for a compact snapshot (server status, last build, last tests).
+   - Multi-workspace dashboard: shared daemon at ``http://127.0.0.1:8200/dashboard`` (auto-started \
+unless ``SQUIRE_DISABLE_DAEMON=1``). Set ``workspace_slug`` in ``squire_config.yml`` for registration.
+
+4. **Builds**
+   - `list_builds` → `trigger_build` → `get_build_status` or `get_latest_builds`; \
+`cancel_build` to stop a run.
+
+5. **Tests**
+   - `list_test_suites` → `run_tests` (set `background=true` for async runs, then \
+`get_test_results`) → `get_latest_test_results`.
+
+6. **Health**
+   - `list_health_checks` → `check_health`; `get_system_health` for machine-level metrics.
+
+7. **Resources**
+   - Optional: `build://{name}`, `tests://{name}`, `health://system`, `config://current` for \
+YAML views of config and last results.
+"""
 
 
 async def log_registered_mcp_surface_async(app: FastMCP) -> None:
@@ -39,8 +81,7 @@ async def log_registered_mcp_surface_async(app: FastMCP) -> None:
     )
 
     print(
-        f"[squire-mcp] Registered MCP tools ({len(tool_names)}): "
-        + ", ".join(tool_names),
+        f"[squire-mcp] Registered MCP tools ({len(tool_names)}): " + ", ".join(tool_names),
         file=sys.stderr,
         flush=True,
     )
@@ -54,21 +95,148 @@ async def log_registered_mcp_surface_async(app: FastMCP) -> None:
 def create_app(config: SquireConfig | None = None) -> FastMCP:
     """Build and return a configured FastMCP application."""
 
-    if config is None:
-        config = SquireConfig.find_and_load()
+    # IDE workspace: fixed at server startup. Config and initialize_project use this only.
+    ide_workspace_root = Path.cwd().resolve()
 
-    status_manager = StatusManager()
+    if config is None:
+        config = SquireConfig.find_and_load_in_workspace(ide_workspace_root)
+
+    use_daemon = os.environ.get("SQUIRE_DISABLE_DAEMON", "").lower() not in (
+        "1",
+        "true",
+        "yes",
+    )
+    workspace_root = SquireConfig.find_workspace_root(ide_workspace_root)
+    config_summary = {
+        "builds": len(config.builds),
+        "test_suites": len(config.tests),
+        "health_checks": len(config.health_checks),
+    }
+    daemon_sink: dict[str, Any] = {"client": None, "slug": None}
+
+    def _daemon_on_change(snapshot: dict[str, object]) -> None:
+        client = daemon_sink.get("client")
+        slug = daemon_sink.get("slug")
+        if client is None or not slug:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        payload = dict(snapshot)
+        payload["config_summary"] = config_summary
+        loop.create_task(client.post_snapshot(str(slug), payload))
+
+    publish_to_daemon = bool(
+        use_daemon and config.workspace_slug and workspace_root is not None
+    )
+    if use_daemon and not publish_to_daemon:
+        print(
+            "[squire-mcp] Daemon enabled: set `workspace_slug` in squire_config and place "
+            "squire_config.yaml or squire_config.yml in the IDE workspace folder to register "
+            "on the dashboard.",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    status_manager = StatusManager(
+        on_change=_daemon_on_change if publish_to_daemon else None,
+    )
     build_monitor = BuildMonitor(config.builds, status=status_manager)
     test_runner = TestRunner(config.tests, status=status_manager)
     health_checker = HealthChecker(config.health_checks)
-    _process_manager = ProcessManager(config.managed_processes)
+    process_manager = ProcessManager(config.managed_processes)
+
+    # Fire-and-forget tasks must be cancelled before MCP lifespan tears down,
+    # or the event loop can log pending async_generator_athrow / orphan tasks.
+    background_tasks: set[asyncio.Task[None]] = set()
+
+    def _spawn_background(
+        coro: Coroutine[Any, Any, None], *, name: str | None = None
+    ) -> None:
+        task = asyncio.create_task(coro, name=name or "squire-background")
+        background_tasks.add(task)
+        task.add_done_callback(background_tasks.discard)
 
     @asynccontextmanager
     async def lifespan(_app: FastMCP) -> AsyncIterator[None]:
         """Manage startup and shutdown of background resources."""
-        yield
-        await build_monitor.cleanup()
-        await test_runner.cleanup()
+        await process_manager.start_all()
+
+        daemon_client: DaemonHttpClient | None = None
+        daemon_session_id: str | None = None
+        ping_task: asyncio.Task[None] | None = None
+
+        if use_daemon:
+            await ensure_daemon_running()
+            base_url, _, _ = resolve_daemon_endpoint()
+            daemon_client = DaemonHttpClient(base_url)
+            daemon_session_id = await daemon_client.create_session()
+            if daemon_session_id is None:
+                print(
+                    "[squire-mcp] Warning: could not open a daemon session; "
+                    "dashboard session tracking may be inaccurate.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            else:
+
+                async def _ping_loop() -> None:
+                    assert daemon_client is not None
+                    assert daemon_session_id is not None
+                    while True:
+                        await asyncio.sleep(10.0)
+                        await daemon_client.ping_session(daemon_session_id)
+
+                ping_task = asyncio.create_task(_ping_loop(), name="squire-daemon-ping")
+
+            if publish_to_daemon and daemon_client is not None:
+                assert workspace_root is not None
+                assert config.workspace_slug is not None
+                registered = await daemon_client.register_workspace(
+                    config.workspace_slug,
+                    str(workspace_root),
+                    {
+                        "builds": config_summary["builds"],
+                        "test_suites": config_summary["test_suites"],
+                        "health_checks": config_summary["health_checks"],
+                    },
+                )
+                if registered:
+                    daemon_sink["client"] = daemon_client
+                    daemon_sink["slug"] = config.workspace_slug
+                    init_snap = dict(status_manager.workspace_status())
+                    init_snap["config_summary"] = config_summary
+                    await daemon_client.post_snapshot(config.workspace_slug, init_snap)
+                else:
+                    print(
+                        "[squire-mcp] Warning: daemon rejected workspace registration.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
+        try:
+            yield
+        finally:
+            if ping_task is not None:
+                ping_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await ping_task
+            if daemon_client is not None:
+                if daemon_session_id is not None:
+                    await daemon_client.delete_session(daemon_session_id)
+                await daemon_client.aclose()
+            daemon_sink["client"] = None
+            daemon_sink["slug"] = None
+
+            for t in list(background_tasks):
+                if not t.done():
+                    t.cancel()
+            if background_tasks:
+                await asyncio.gather(*background_tasks, return_exceptions=True)
+            await build_monitor.cleanup()
+            await test_runner.cleanup()
+            await process_manager.stop_all()
 
     app = FastMCP(
         name="squire",
@@ -98,11 +266,35 @@ def create_app(config: SquireConfig | None = None) -> FastMCP:
     async def edits_finished() -> str:
         """Signal that code edits are complete.
 
-        Sets server status to BUSY and starts builds and tests execution.
-        Server will transition to READY once all work completes.
+        Sets status to READY (clears the edits lock). If ``on_edits_finished``
+        runs builds or tests, status becomes BUSY only when that work actually
+        starts (via the shared work counter), then READY again when idle.
         """
-        status_manager.set_status(ServerStatus.BUSY)
-        return "Status set to busy. Builds and tests execution started."
+        off = config.on_edits_finished
+        status_manager.set_status(ServerStatus.READY)
+        if not off.run_tests and not off.run_builds:
+            return "Edits finished; no automation configured (status: ready)."
+
+        async def _edits_finished_batch() -> None:
+            try:
+                if off.run_builds:
+                    for bname in list(build_monitor._builds.keys()):
+                        bid = await build_monitor.trigger_build(bname)
+                        await build_monitor.wait_for_build(bid)
+                if off.run_tests:
+                    for tname in list(test_runner._tests.keys()):
+                        await test_runner.run_tests(tname, background=False)
+            finally:
+                status_manager.reconcile_busy_state()
+
+        _spawn_background(
+            _edits_finished_batch(),
+            name="squire-edits-finished-batch",
+        )
+        return (
+            "Edits finished (status: ready). Configured builds/tests will run "
+            "in the background; status becomes busy while they execute."
+        )
 
     @app.tool()
     async def workspace_status() -> dict[str, object]:
@@ -115,12 +307,34 @@ def create_app(config: SquireConfig | None = None) -> FastMCP:
         """
         return status_manager.workspace_status()
 
+    @app.tool()
+    async def initialize_project() -> str:
+        """Create an empty ``squire_config.yml`` in the workspace if none exists there.
+
+        Only the IDE workspace directory is considered (the folder that was the process
+        working directory when this MCP server started). Parent folders are not scanned
+        or modified. If ``squire_config.yml`` or ``squire_config.yaml`` is already present
+        there, no file is created.
+
+        Returns:
+            A short status message (no filesystem paths).
+        """
+        return initialize_squire_config_yml(ide_workspace_root)
+
+    @app.tool()
+    async def activate_project() -> str:
+        """Return concise guidance for AI agents on how to use Squire MCP tools.
+
+        Call this near the start of a coding session when you want a reminder of the
+        recommended workflow (config, edits_start/finished, builds, tests, health,
+        resources).
+        """
+        return _ACTIVATE_PROJECT_GUIDE
+
     # --- Build tools ---
 
     @app.tool()
-    async def trigger_build(
-        build_name: str, args: list[str] | None = None
-    ) -> str:
+    async def trigger_build(build_name: str, args: list[str] | None = None) -> str:
         """Trigger a build by name and return the build ID.
 
         Args:
@@ -257,22 +471,51 @@ def create_app(config: SquireConfig | None = None) -> FastMCP:
     @app.resource("build://{build_name}")
     async def build_resource(build_name: str) -> str:
         """Get information about a configured build."""
-        return f"Build: {build_name} (not yet implemented)"
+        if build_name not in build_monitor._builds:
+            return str(
+                yaml.dump(
+                    {"error": f"Unknown build: {build_name}"},
+                    default_flow_style=False,
+                )
+            )
+        spec = build_monitor._builds[build_name]
+        last = build_monitor.last_status_for_name(build_name)
+        return str(
+            yaml.dump(
+                {"config": spec.model_dump(), "last_run": last},
+                default_flow_style=False,
+            )
+        )
 
     @app.resource("tests://{test_name}")
     async def test_resource(test_name: str) -> str:
         """Get information about a configured test suite."""
-        return f"Test suite: {test_name} (not yet implemented)"
+        if test_name not in test_runner._tests:
+            return str(
+                yaml.dump(
+                    {"error": f"Unknown test suite: {test_name}"},
+                    default_flow_style=False,
+                )
+            )
+        spec = test_runner._tests[test_name]
+        last = test_runner.last_result_for_name(test_name)
+        return str(
+            yaml.dump(
+                {"config": spec.model_dump(), "last_run": last},
+                default_flow_style=False,
+            )
+        )
 
     @app.resource("health://system")
     async def health_system_resource() -> str:
         """Get system health summary."""
-        return "System health check (not yet implemented)"
+        data = await health_checker.get_system_health()
+        return str(yaml.dump(data, default_flow_style=False))
 
     @app.resource("config://current")
     async def config_resource() -> str:
         """Get the current Squire configuration."""
-        return yaml.dump(config.model_dump(), default_flow_style=False)
+        return str(yaml.dump(config.model_dump(), default_flow_style=False))
 
     # Store refs for the combined app builder
     app._squire_status_manager = status_manager  # type: ignore[attr-defined]
@@ -300,31 +543,16 @@ def create_dashboard_http_app(config: SquireConfig | None = None) -> Starlette:
     return _starlette_dashboard_for_mcp(create_app(config))
 
 
-async def run_stdio_with_dashboard() -> None:
-    """Run MCP on stdio and serve the dashboard over HTTP in the same process."""
-    import uvicorn
-
+async def run_stdio_mcp() -> None:
+    """Run MCP on stdio; shared daemon serves the multi-workspace dashboard."""
     mcp_app = create_app()
     await log_registered_mcp_surface_async(mcp_app)
-
-    http_app = _starlette_dashboard_for_mcp(mcp_app)
-
-    uvicorn_config = uvicorn.Config(
-        http_app,
-        host=DASHBOARD_HOST,
-        port=DASHBOARD_PORT,
-        log_level="warning",
-    )
-    server = uvicorn.Server(uvicorn_config)
-    await asyncio.gather(
-        server.serve(),
-        mcp_app.run_stdio_async(),
-    )
+    await mcp_app.run_stdio_async()
 
 
 def main() -> None:
-    """Entry point for the ``squire-mcp`` console script (stdio MCP + HTTP dashboard)."""
-    asyncio.run(run_stdio_with_dashboard())
+    """Entry point for the ``squire-mcp`` console script (stdio MCP)."""
+    asyncio.run(run_stdio_mcp())
 
 
 if __name__ == "__main__":
