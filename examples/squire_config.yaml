@@ -1,0 +1,13 @@
+# Squire MCP — Minimal Configuration Example
+
+builds:
+  - name: build
+    command: ["npm", "run", "build"]
+
+tests:
+  - name: unit
+    command: ["pytest", "tests/"]
+
+health_checks:
+  - name: disk_space
+    command: ["df", "-h", "/"]

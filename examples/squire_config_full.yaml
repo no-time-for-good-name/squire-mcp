@@ -1,0 +1,50 @@
+# Squire MCP — Full Configuration Example
+
+# Builds that Squire can monitor and trigger
+builds:
+  - name: production
+    command: ["npm", "run", "build"]
+    working_dir: "."
+    timeout_seconds: 300
+    watch_pattern: "dist/**"
+
+  - name: dev
+    command: ["npm", "run", "build:dev"]
+    working_dir: "."
+    timeout_seconds: 60
+
+# Test suites that Squire can run
+tests:
+  - name: unit
+    command: ["pytest", "tests/", "-x"]
+    working_dir: "."
+    framework: "pytest"
+    timeout_seconds: 180
+
+  - name: integration
+    command: ["pytest", "tests/integration/"]
+    working_dir: "."
+    framework: "pytest"
+    timeout_seconds: 300
+
+# Health checks for monitoring dev environment
+health_checks:
+  - name: database
+    type: "process"
+    process_name: "postgres"
+
+  - name: disk_space
+    type: "custom"
+    command: ["df", "-h", "/"]
+
+  - name: dependencies
+    type: "custom"
+    command: ["npm", "list", "--depth=0"]
+
+# Processes that Squire manages (start/stop/restart)
+managed_processes:
+  - name: dev_server
+    command: ["npm", "run", "dev"]
+    working_dir: "."
+    auto_restart: true
+    port: 3000

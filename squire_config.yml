@@ -1,0 +1,15 @@
+# Squire MCP — squire-mcp workspace (Python package)
+
+builds:
+  - name: lint
+    command: ["uv", "run", "ruff", "check", "."]
+  - name: typecheck
+    command: ["uv", "run", "mypy", "squire_mcp"]
+
+tests:
+  - name: unit
+    command: ["uv", "run", "pytest", "tests/"]
+
+health_checks: []
+
+managed_processes: []
