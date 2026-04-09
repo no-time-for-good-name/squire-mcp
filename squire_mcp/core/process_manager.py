@@ -9,22 +9,18 @@ import sys
 from pathlib import Path
 
 from squire_mcp.config import ManagedProcess
+from squire_mcp.core.subprocess_runner import resolve_working_dir
 
 
 class ProcessManager:
     """Starts, stops, and monitors long-running processes."""
 
-    def __init__(self, processes: list[ManagedProcess]) -> None:
+    def __init__(self, processes: list[ManagedProcess], workspace_root: Path) -> None:
         self._specs = {p.name: p for p in processes}
+        self._workspace_root = workspace_root
         self._supervisors: dict[str, asyncio.Task[None]] = {}
         self._procs: dict[str, asyncio.subprocess.Process] = {}
         self._stop = asyncio.Event()
-
-    def _resolve_cwd(self, working_dir: str) -> Path:
-        p = Path(working_dir)
-        if not p.is_absolute():
-            p = Path.cwd() / p
-        return p.resolve()
 
     async def _spawn_managed(
         self, argv: list[str], cwd: Path
@@ -45,7 +41,7 @@ class ProcessManager:
         )
 
     async def _supervise(self, name: str, spec: ManagedProcess) -> None:
-        cwd = self._resolve_cwd(spec.working_dir)
+        cwd = resolve_working_dir(spec.working_dir, self._workspace_root)
         while not self._stop.is_set():
             proc = await self._spawn_managed(list(spec.command), cwd)
             self._procs[name] = proc

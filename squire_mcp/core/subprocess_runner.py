@@ -10,12 +10,20 @@ from pathlib import Path
 DEFAULT_MAX_OUTPUT_BYTES = 2 * 1024 * 1024
 
 
-def resolve_working_dir(working_dir: str) -> Path:
-    """Resolve *working_dir* relative to process CWD when not absolute."""
+def resolve_working_dir(working_dir: str | None, workspace_root: Path) -> Path:
+    """Resolve working directory for a subprocess.
+
+    * None or empty string means *workspace_root*.
+    * Absolute paths are resolved as-is.
+    * Relative paths are resolved under *workspace_root* (not process CWD).
+    """
+    root = workspace_root.resolve()
+    if working_dir is None or working_dir == "":
+        return root
     p = Path(working_dir)
-    if not p.is_absolute():
-        p = Path.cwd() / p
-    return p.resolve()
+    if p.is_absolute():
+        return p.resolve()
+    return (root / p).resolve()
 
 
 async def _read_stream_capped(stream: asyncio.StreamReader, max_bytes: int) -> bytes:

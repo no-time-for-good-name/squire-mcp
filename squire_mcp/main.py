@@ -13,7 +13,13 @@ from mcp.server.fastmcp import FastMCP
 from starlette.applications import Starlette
 from starlette.routing import Mount
 
-from squire_mcp.config import SquireConfig, initialize_squire_config_yml
+from squire_mcp.config import (
+    SQUIRE_CONFIG_SUBDIR,
+    SquireConfig,
+    resolve_squire_config_path_in_workspace,
+    write_new_squire_config_yml,
+    workspace_slug_from_path,
+)
 from squire_mcp.core import BuildMonitor, HealthChecker, ProcessManager, TestRunner
 from squire_mcp.daemon_client import DaemonHttpClient
 from squire_mcp.daemon_lifecycle import ensure_daemon_running, resolve_daemon_endpoint
@@ -22,44 +28,6 @@ from squire_mcp.server_status import ServerStatus, StatusManager
 
 DASHBOARD_HOST = "127.0.0.1"
 DASHBOARD_PORT = 8199
-
-_ACTIVATE_PROJECT_GUIDE = """\
-Squire MCP — suggested agent workflow
-
-1. **Project setup**
-   - Configuration is read only from `squire_config.yaml` or `squire_config.yml` in the \
-IDE workspace folder (fixed when the MCP server started), not from parent directories.
-   - If the repo has no config file yet, call `initialize_project` to create an empty \
-`squire_config.yml` in the IDE workspace folder (fixed when the MCP server process \
-started), then edit it to add builds, tests, \
-and health checks. Restart or reload the MCP server after changing config if your client \
-does not pick up changes automatically.
-
-2. **Edit coordination**
-   - Call `edits_start` before large or risky edits so running builds/tests are stopped.
-   - Call `edits_finished` when done; optional `on_edits_finished` automation may run builds \
-or tests afterward.
-
-3. **Status**
-   - Use `workspace_status` for a compact snapshot (server status, last build, last tests).
-   - Multi-workspace dashboard: shared daemon at ``http://127.0.0.1:8200/dashboard`` (auto-started \
-unless ``SQUIRE_DISABLE_DAEMON=1``). Set ``workspace_slug`` in ``squire_config.yml`` for registration.
-
-4. **Builds**
-   - `list_builds` → `trigger_build` → `get_build_status` or `get_latest_builds`; \
-`cancel_build` to stop a run.
-
-5. **Tests**
-   - `list_test_suites` → `run_tests` (set `background=true` for async runs, then \
-`get_test_results`) → `get_latest_test_results`.
-
-6. **Health**
-   - `list_health_checks` → `check_health`; `get_system_health` for machine-level metrics.
-
-7. **Resources**
-   - Optional: `build://{name}`, `tests://{name}`, `health://system`, `config://current` for \
-YAML views of config and last results.
-"""
 
 
 async def log_registered_mcp_surface_async(app: FastMCP) -> None:
@@ -95,7 +63,7 @@ async def log_registered_mcp_surface_async(app: FastMCP) -> None:
 def create_app(config: SquireConfig | None = None) -> FastMCP:
     """Build and return a configured FastMCP application."""
 
-    # IDE workspace: fixed at server startup. Config and initialize_project use this only.
+    # IDE workspace: initial load from process cwd; use ``activate_workspace`` to switch.
     ide_workspace_root = Path.cwd().resolve()
 
     if config is None:
@@ -106,8 +74,11 @@ def create_app(config: SquireConfig | None = None) -> FastMCP:
         "true",
         "yes",
     )
-    workspace_root = SquireConfig.find_workspace_root(ide_workspace_root)
-    config_summary = {
+    active_workspace_root = SquireConfig.find_workspace_root(ide_workspace_root)
+    commands_workspace_root = (
+        active_workspace_root if active_workspace_root is not None else ide_workspace_root
+    )
+    config_summary: dict[str, int] = {
         "builds": len(config.builds),
         "test_suites": len(config.tests),
         "health_checks": len(config.health_checks),
@@ -124,28 +95,28 @@ def create_app(config: SquireConfig | None = None) -> FastMCP:
         except RuntimeError:
             return
         payload = dict(snapshot)
-        payload["config_summary"] = config_summary
+        payload["config_summary"] = dict(config_summary)
         loop.create_task(client.post_snapshot(str(slug), payload))
 
     publish_to_daemon = bool(
-        use_daemon and config.workspace_slug and workspace_root is not None
+        use_daemon and config.workspace_slug and active_workspace_root is not None
     )
     if use_daemon and not publish_to_daemon:
         print(
-            "[squire-mcp] Daemon enabled: set `workspace_slug` in squire_config and place "
-            "squire_config.yaml or squire_config.yml in the IDE workspace folder to register "
-            "on the dashboard.",
+            "[squire-mcp] Daemon enabled: call `activate_workspace` with your project folder, "
+            "or set `workspace_slug` and keep `.squire/config.yml` (or `config.yaml`) next to "
+            "the process cwd at startup to register on the dashboard.",
             file=sys.stderr,
             flush=True,
         )
 
-    status_manager = StatusManager(
-        on_change=_daemon_on_change if publish_to_daemon else None,
+    status_manager = StatusManager(on_change=_daemon_on_change)
+    build_monitor = BuildMonitor(
+        config.builds, commands_workspace_root, status=status_manager
     )
-    build_monitor = BuildMonitor(config.builds, status=status_manager)
-    test_runner = TestRunner(config.tests, status=status_manager)
-    health_checker = HealthChecker(config.health_checks)
-    process_manager = ProcessManager(config.managed_processes)
+    test_runner = TestRunner(config.tests, commands_workspace_root, status=status_manager)
+    health_checker = HealthChecker(config.health_checks, commands_workspace_root)
+    process_manager = ProcessManager(config.managed_processes, commands_workspace_root)
 
     # Fire-and-forget tasks must be cancelled before MCP lifespan tears down,
     # or the event loop can log pending async_generator_athrow / orphan tasks.
@@ -191,11 +162,11 @@ def create_app(config: SquireConfig | None = None) -> FastMCP:
                 ping_task = asyncio.create_task(_ping_loop(), name="squire-daemon-ping")
 
             if publish_to_daemon and daemon_client is not None:
-                assert workspace_root is not None
+                assert active_workspace_root is not None
                 assert config.workspace_slug is not None
                 registered = await daemon_client.register_workspace(
                     config.workspace_slug,
-                    str(workspace_root),
+                    str(active_workspace_root),
                     {
                         "builds": config_summary["builds"],
                         "test_suites": config_summary["test_suites"],
@@ -206,7 +177,7 @@ def create_app(config: SquireConfig | None = None) -> FastMCP:
                     daemon_sink["client"] = daemon_client
                     daemon_sink["slug"] = config.workspace_slug
                     init_snap = dict(status_manager.workspace_status())
-                    init_snap["config_summary"] = config_summary
+                    init_snap["config_summary"] = dict(config_summary)
                     await daemon_client.post_snapshot(config.workspace_slug, init_snap)
                 else:
                     print(
@@ -242,7 +213,9 @@ def create_app(config: SquireConfig | None = None) -> FastMCP:
         name="squire",
         instructions=(
             "Squire provides real-time build status, test results, "
-            "and dev environment health for AI coding agents."
+            "and dev environment health for AI coding agents. "
+            "Call activate_workspace with the project root path to load or create "
+            ".squire/config.yml and apply configuration for this session."
         ),
         lifespan=lifespan,
     )
@@ -308,28 +281,120 @@ def create_app(config: SquireConfig | None = None) -> FastMCP:
         return status_manager.workspace_status()
 
     @app.tool()
-    async def initialize_project() -> str:
-        """Create an empty ``squire_config.yml`` in the workspace if none exists there.
+    async def activate_workspace(workspace_path: str) -> dict[str, object]:
+        """Point Squire at a workspace folder: load config or create ``.squire/config.yml``.
 
-        Only the IDE workspace directory is considered (the folder that was the process
-        working directory when this MCP server started). Parent folders are not scanned
-        or modified. If ``squire_config.yml`` or ``squire_config.yaml`` is already present
-        there, no file is created.
+        If neither ``.squire/config.yaml`` nor ``.squire/config.yml`` exists under the given
+        directory, creates ``.squire/config.yml`` with ``workspace_slug`` set to the folder
+        name and empty ``builds``, ``tests``, ``health_checks``, and ``managed_processes``
+        sections (plus default ``on_edits_finished``).
+
+        If a config file already exists, it is loaded and applied to this MCP process
+        (builds, tests, health checks, managed processes, daemon registration, and
+        ``config://current``). Running builds and tests are cancelled; managed processes
+        are restarted to match the new config.
+
+        Args:
+            workspace_path: Absolute or relative path to the workspace root directory.
 
         Returns:
-            A short status message (no filesystem paths).
+            A structured result with ``ok``, ``created_new_config_file``, counts, and
+            ``workspace_slug`` (or ``error`` / ``message`` on failure).
         """
-        return initialize_squire_config_yml(ide_workspace_root)
+        nonlocal config, ide_workspace_root, active_workspace_root
+        nonlocal build_monitor, test_runner, health_checker, process_manager
+        nonlocal commands_workspace_root
 
-    @app.tool()
-    async def activate_project() -> str:
-        """Return concise guidance for AI agents on how to use Squire MCP tools.
+        root_path = Path(workspace_path).expanduser()
+        if not root_path.is_absolute():
+            root_path = Path.cwd() / root_path
+        root_path = root_path.resolve()
+        if not root_path.is_dir():
+            return {
+                "ok": False,
+                "error": "path_is_not_a_directory",
+                "message": "workspace_path must be an existing directory.",
+            }
 
-        Call this near the start of a coding session when you want a reminder of the
-        recommended workflow (config, edits_start/finished, builds, tests, health,
-        resources).
-        """
-        return _ACTIVATE_PROJECT_GUIDE
+        existing_cfg = resolve_squire_config_path_in_workspace(root_path)
+        created = False
+        if existing_cfg is None:
+            slug = workspace_slug_from_path(root_path)
+            new_cfg_path = write_new_squire_config_yml(root_path, workspace_slug=slug)
+            created = True
+            new_config = SquireConfig.load_from_file(new_cfg_path)
+        else:
+            new_config = SquireConfig.load_from_file(existing_cfg)
+
+        await build_monitor.cleanup()
+        await test_runner.cleanup()
+        await process_manager.stop_all()
+
+        ide_workspace_root = root_path
+        active_workspace_root = SquireConfig.find_workspace_root(root_path)
+        commands_workspace_root = (
+            active_workspace_root if active_workspace_root is not None else ide_workspace_root
+        )
+        config = new_config
+        config_summary.clear()
+        config_summary.update(
+            {
+                "builds": len(config.builds),
+                "test_suites": len(config.tests),
+                "health_checks": len(config.health_checks),
+            }
+        )
+
+        build_monitor = BuildMonitor(
+            config.builds, commands_workspace_root, status=status_manager
+        )
+        test_runner = TestRunner(config.tests, commands_workspace_root, status=status_manager)
+        health_checker = HealthChecker(config.health_checks, commands_workspace_root)
+        process_manager = ProcessManager(config.managed_processes, commands_workspace_root)
+        await process_manager.start_all()
+
+        app._squire_config = config  # type: ignore[attr-defined]
+
+        client = daemon_sink.get("client")
+        daemon_sink["slug"] = None
+        if (
+            use_daemon
+            and client is not None
+            and config.workspace_slug
+            and active_workspace_root is not None
+        ):
+            registered = await client.register_workspace(
+                config.workspace_slug,
+                str(active_workspace_root),
+                {
+                    "builds": config_summary["builds"],
+                    "test_suites": config_summary["test_suites"],
+                    "health_checks": config_summary["health_checks"],
+                },
+            )
+            if registered:
+                daemon_sink["slug"] = config.workspace_slug
+                init_snap = dict(status_manager.workspace_status())
+                init_snap["config_summary"] = dict(config_summary)
+                await client.post_snapshot(config.workspace_slug, init_snap)
+
+        if created:
+            cfg_name = f"{SQUIRE_CONFIG_SUBDIR}/config.yml"
+        else:
+            try:
+                cfg_name = existing_cfg.resolve().relative_to(root_path).as_posix()
+            except ValueError:
+                cfg_name = existing_cfg.name
+        return {
+            "ok": True,
+            "created_new_config_file": created,
+            "config_filename": cfg_name,
+            "workspace_slug": config.workspace_slug,
+            "builds": len(config.builds),
+            "test_suites": len(config.tests),
+            "health_checks": len(config.health_checks),
+            "managed_processes": len(config.managed_processes),
+        }
 
     # --- Build tools ---
 
@@ -338,7 +403,7 @@ def create_app(config: SquireConfig | None = None) -> FastMCP:
         """Trigger a build by name and return the build ID.
 
         Args:
-            build_name: Name of the build as configured in squire_config.yaml
+            build_name: Name of the build as configured in ``.squire/config.yml``
             args: Optional additional arguments to pass to the build command
 
         Returns:
@@ -398,7 +463,7 @@ def create_app(config: SquireConfig | None = None) -> FastMCP:
         """Run tests and return results or a run ID for background execution.
 
         Args:
-            test_name: Name of the test suite as configured in squire_config.yaml
+            test_name: Name of the test suite as configured in ``.squire/config.yml``
             args: Optional additional arguments to pass to the test command
             background: If True, run in background and return a run ID immediately
 
@@ -445,7 +510,7 @@ def create_app(config: SquireConfig | None = None) -> FastMCP:
         """Run a specific health check.
 
         Args:
-            check_name: Name of the health check as configured in squire_config.yaml
+            check_name: Name of the health check as configured in ``.squire/config.yml``
 
         Returns:
             HealthStatus with healthy, message, details, timestamp

@@ -2,6 +2,7 @@
 
 import asyncio
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -15,6 +16,7 @@ async def test_trigger_build_and_wait() -> None:
     status = StatusManager()
     mon = BuildMonitor(
         [BuildCommand(name="py_ok", command=[sys.executable, "-c", "print(1)"])],
+        Path.cwd(),
         status=status,
     )
     bid = await mon.trigger_build("py_ok")
@@ -33,6 +35,7 @@ async def test_trigger_build_rejects_when_waiting_edits() -> None:
     status.set_status(ServerStatus.WAITING_EDITS_FINISHED)
     mon = BuildMonitor(
         [BuildCommand(name="x", command=[sys.executable, "-c", "0"])],
+        Path.cwd(),
         status=status,
     )
     with pytest.raises(ValueError, match="edits_finished"):
@@ -49,6 +52,7 @@ async def test_cancel_build() -> None:
                 command=[sys.executable, "-c", "import time; time.sleep(30)"],
             )
         ],
+        Path.cwd(),
         status=status,
     )
     bid = await mon.trigger_build("slow")

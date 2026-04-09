@@ -59,5 +59,5 @@ squire_daemon/
 
 - **Entry points:** `squire_mcp.main:main` (stdio MCP); `squire_daemon.main:main` (HTTP daemon).
 - **Lifecycle:** Each MCP process creates a daemon session (ping every 10s), registers its workspace when `workspace_slug` + config root exist, and pushes snapshots on status changes. When the last session ends or goes stale, the daemon exits after a short grace period.
-- **Config:** Loaded from `squire_config.yaml` / `.yml` (walks up from CWD). `on_edits_finished` controls post-`edits_finished` automation.
+- **Config:** Loaded from `.squire/config.yaml` or `.squire/config.yml` in the workspace root only (no upward search). `on_edits_finished` controls post-`edits_finished` automation.
 - **Core modules:** Builds/tests use `asyncio.create_subprocess_exec`; health uses psutil and optional commands; `ProcessManager` starts configured processes at MCP lifespan startup.

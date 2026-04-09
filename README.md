@@ -8,9 +8,10 @@ Armoring your AI agent with real-time project vitals. While your agent focuses o
 
 | Area | State |
 |------|--------|
-| Config discovery (`squire_config.yaml` / `squire_config.yml`, walk up from CWD) | Done |
+| Config discovery (`.squire/config.yaml` or `.squire/config.yml` under workspace root only) | Done |
 | MCP tools registered (see below) | Done |
 | `workspace_status` | Done (in-memory status + last build/tests) |
+| `activate_workspace` | Done — load or create `.squire/config.yml` under a given path and apply config to the running server |
 | `edits_start` | Done — cancels running builds/tests; sets `waiting_edits_finished` |
 | `edits_finished` | Done — clears lock; runs `on_edits_finished` automation (see Configuration) |
 | `list_builds`, `list_test_suites`, `list_health_checks` | Done (names from config) |
@@ -37,7 +38,7 @@ pip install -e ".[dev]"
 
 ## Configuration
 
-Create `squire_config.yaml` or `squire_config.yml` in your project root (or a parent directory; search walks up a few levels):
+Put your config at **`.squire/config.yml`** (or `.squire/config.yaml`) under the **workspace root**—the folder you pass to `activate_workspace`, or the process working directory at startup. Squire creates `.squire/config.yml` when you activate a workspace that has no config yet. Parent directories are not searched.
 
 ```yaml
 # Optional: stable id for the daemon UI when using multiple workspaces
@@ -46,6 +47,7 @@ workspace_slug: my-app
 builds:
   - name: build
     command: ["npm", "run", "build"]
+    # Optional: workingDir or working_dir (see below)
 
 tests:
   - name: unit
@@ -64,7 +66,31 @@ on_edits_finished:
   run_builds: false
 ```
 
-See [`examples/squire_config_full.yaml`](examples/squire_config_full.yaml) for all schema options.
+### Working directory (`workingDir` / `working_dir`)
+
+For **builds**, **tests**, **health_checks** (custom command checks only), and **managed_processes**, you can set where the subprocess runs:
+
+| Key | Notes |
+|-----|--------|
+| `workingDir` or `working_dir` | Optional. If omitted (or null), the working directory is the **active workspace root** (the directory that contains your config after `activate_workspace`, or startup cwd when no config file is present). |
+| Relative values | Resolved under that workspace root, not under the MCP server’s current working directory. |
+| Absolute values | Used as-is. |
+
+Example:
+
+```yaml
+builds:
+  - name: frontend
+    command: ["npm", "run", "build"]
+    workingDir: packages/web
+
+tests:
+  - name: api
+    command: ["pytest", "tests"]
+    working_dir: services/api
+```
+
+See [`examples/squire_config_full.yaml`](examples/squire_config_full.yaml) for all schema options (copy or merge into `.squire/config.yml` in your project).
 
 ## Usage
 
@@ -73,7 +99,7 @@ The `squire-mcp` command runs the MCP server on **stdio**. It ensures a shared *
 - **Dashboard:** `http://127.0.0.1:8200/dashboard` (all workspaces)
 - **Workspace detail:** `http://127.0.0.1:8200/dashboard/w/{workspace_slug}`
 
-Set `workspace_slug` in `squire_config.yml` (and keep a discoverable config file under your project cwd) so this MCP process registers and streams status to the daemon. Without a slug, the MCP tools still work; only dashboard registration and live snapshots are skipped.
+Set `workspace_slug` in `.squire/config.yml` (and keep that file under your project workspace root or pass `activate_workspace` so it is discovered) so this MCP process registers and streams status to the daemon. Without a slug, the MCP tools still work; only dashboard registration and live snapshots are skipped.
 
 Environment variables:
 

@@ -1,4 +1,5 @@
 # Squire MCP — Full Configuration Example
+# Place this file at <workspace_root>/.squire/config.yml (or config.yaml).
 
 # Stable id for the shared daemon dashboard (optional; set for multi-workspace UI)
 workspace_slug: my-app

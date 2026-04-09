@@ -1,6 +1,7 @@
 """Tests for HealthChecker."""
 
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -17,7 +18,8 @@ async def test_custom_check_command_success() -> None:
                 type="custom",
                 command=[sys.executable, "-c", "print('ok')"],
             )
-        ]
+        ],
+        Path.cwd(),
     )
     r = await hc.check_health("ok")
     assert r["healthy"] is True
@@ -32,7 +34,8 @@ async def test_custom_check_command_failure() -> None:
                 type="custom",
                 command=[sys.executable, "-c", "raise SystemExit(1)"],
             )
-        ]
+        ],
+        Path.cwd(),
     )
     r = await hc.check_health("bad")
     assert r["healthy"] is False
@@ -40,7 +43,7 @@ async def test_custom_check_command_failure() -> None:
 
 @pytest.mark.asyncio
 async def test_get_system_health_shape() -> None:
-    hc = HealthChecker([])
+    hc = HealthChecker([], Path.cwd())
     r = await hc.get_system_health()
     assert "cpu_percent" in r
     assert "memory_percent" in r

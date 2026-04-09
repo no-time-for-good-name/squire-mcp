@@ -8,6 +8,7 @@ import re
 import time
 import uuid
 from collections import deque
+from pathlib import Path
 
 from squire_mcp.config import TestCommand
 from squire_mcp.core.subprocess_runner import resolve_working_dir, run_command
@@ -43,8 +44,15 @@ def parse_test_result_counts(
 class TestRunner:
     """Runs test suites and stores results in memory."""
 
-    def __init__(self, tests: list[TestCommand], status: StatusManager | None = None) -> None:
+    def __init__(
+        self,
+        tests: list[TestCommand],
+        workspace_root: Path,
+        *,
+        status: StatusManager | None = None,
+    ) -> None:
         self._tests = {t.name: t for t in tests}
+        self._workspace_root = workspace_root
         self._status = status
         self._records: dict[str, dict[str, object]] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
@@ -66,7 +74,7 @@ class TestRunner:
         argv = list(spec.command)
         if extra_args:
             argv = argv + list(extra_args)
-        cwd = resolve_working_dir(spec.working_dir)
+        cwd = resolve_working_dir(spec.working_dir, self._workspace_root)
         start = time.time()
         try:
             rec["state"] = "running"

@@ -7,6 +7,7 @@ import contextlib
 import time
 import uuid
 from collections import deque
+from pathlib import Path
 
 from squire_mcp.config import BuildCommand
 from squire_mcp.core.subprocess_runner import resolve_working_dir, run_command
@@ -16,8 +17,15 @@ from squire_mcp.server_status import StatusManager
 class BuildMonitor:
     """Monitors build execution and stores results in memory."""
 
-    def __init__(self, builds: list[BuildCommand], status: StatusManager | None = None) -> None:
+    def __init__(
+        self,
+        builds: list[BuildCommand],
+        workspace_root: Path,
+        *,
+        status: StatusManager | None = None,
+    ) -> None:
         self._builds = {b.name: b for b in builds}
+        self._workspace_root = workspace_root
         self._status = status
         self._records: dict[str, dict[str, object]] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
@@ -57,7 +65,7 @@ class BuildMonitor:
         argv = list(spec.command)
         if extra_args:
             argv = argv + list(extra_args)
-        cwd = resolve_working_dir(spec.working_dir)
+        cwd = resolve_working_dir(spec.working_dir, self._workspace_root)
         try:
             rec["state"] = "running"
             if rec["start_time"] is None:

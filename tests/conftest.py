@@ -24,10 +24,11 @@ def sample_config() -> SquireConfig:
 
 
 @pytest.fixture()
-def temp_config_file(tmp_path: Path) -> Path:
-    """Create a temporary config file and return its path."""
-    config_path = tmp_path / "squire_config.yaml"
-    config_path.write_text(
+def temp_workspace_with_squire_config(tmp_path: Path) -> Path:
+    """Workspace root containing ``.squire/config.yaml`` with a small sample config."""
+    dot = tmp_path / ".squire"
+    dot.mkdir()
+    (dot / "config.yaml").write_text(
         "builds:\n"
         "  - name: test_build\n"
         "    command: ['echo', 'hello']\n"
@@ -37,4 +38,4 @@ def temp_config_file(tmp_path: Path) -> Path:
         "health_checks: []\n"
         "managed_processes: []\n"
     )
-    return config_path
+    return tmp_path

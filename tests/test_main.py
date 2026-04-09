@@ -3,8 +3,10 @@
 import asyncio
 from pathlib import Path
 
+import yaml
+
 from squire_mcp.config import SquireConfig
-from squire_mcp.main import _ACTIVATE_PROJECT_GUIDE, create_app, create_dashboard_http_app
+from squire_mcp.main import create_app, create_dashboard_http_app
 
 
 class TestCreateApp:
@@ -24,8 +26,7 @@ class TestCreateApp:
             "edits_start",
             "edits_finished",
             "workspace_status",
-            "initialize_project",
-            "activate_project",
+            "activate_workspace",
             # Build
             "trigger_build",
             "get_build_status",
@@ -45,35 +46,88 @@ class TestCreateApp:
         for name in expected:
             assert name in tool_names, f"Missing tool: {name}"
 
-    def test_activate_project_guide_mentions_core_tools(self) -> None:
-        assert "edits_start" in _ACTIVATE_PROJECT_GUIDE
-        assert "initialize_project" in _ACTIVATE_PROJECT_GUIDE
-        assert "workspace_status" in _ACTIVATE_PROJECT_GUIDE
+    def test_activate_workspace_creates_config_with_slug(self, tmp_path: Path) -> None:
+        ws = tmp_path / "my_project"
+        ws.mkdir()
 
-    def test_initialize_project_uses_startup_cwd_not_call_time_cwd(
-        self, tmp_path: Path, monkeypatch
-    ) -> None:
-        """initialize_project writes under the cwd at create_app(), not cwd when invoked."""
-
-        nested = tmp_path / "nested"
-        nested.mkdir()
-        monkeypatch.chdir(tmp_path)
         app = create_app(SquireConfig())
-        monkeypatch.chdir(nested)
 
         async def _call():
-            return await app.call_tool("initialize_project", {})
+            return await app.call_tool("activate_workspace", {"workspace_path": str(ws)})
 
-        raw = asyncio.run(_call())
-        blocks, _meta = raw
-        text = blocks[0].text if blocks else ""
-        yml_at_root = tmp_path / "squire_config.yml"
-        yml_in_nested = nested / "squire_config.yml"
-        assert yml_at_root.is_file(), text
-        assert not yml_in_nested.exists()
-        assert "workspace directory" in text
-        assert str(tmp_path) not in text
-        assert str(nested) not in text
+        _blocks, meta = asyncio.run(_call())
+        assert meta["ok"] is True
+        assert meta["created_new_config_file"] is True
+        assert meta["workspace_slug"] == "my_project"
+        assert meta["config_filename"] == ".squire/config.yml"
+        yml = ws / ".squire" / "config.yml"
+        assert yml.is_file()
+        data = yaml.safe_load(yml.read_text(encoding="utf-8"))
+        assert data["workspace_slug"] == "my_project"
+        assert data["builds"] == []
+        assert data["tests"] == []
+
+    def test_activate_workspace_loads_existing_and_updates_process(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        ws_a = tmp_path / "a"
+        ws_a.mkdir()
+        dot_a = ws_a / ".squire"
+        dot_a.mkdir()
+        (dot_a / "config.yml").write_text(
+            "workspace_slug: alpha\nbuilds:\n  - name: b1\n    command: [echo, a]\n"
+            "tests: []\nhealth_checks: []\nmanaged_processes: []\n",
+            encoding="utf-8",
+        )
+        ws_b = tmp_path / "b"
+        ws_b.mkdir()
+        dot_b = ws_b / ".squire"
+        dot_b.mkdir()
+        (dot_b / "config.yml").write_text(
+            "workspace_slug: beta\nbuilds:\n  - name: b2\n    command: [echo, b]\n"
+            "tests: []\nhealth_checks: []\nmanaged_processes: []\n",
+            encoding="utf-8",
+        )
+
+        monkeypatch.chdir(tmp_path)
+        app = create_app(SquireConfig())
+
+        async def act(p: Path):
+            return await app.call_tool("activate_workspace", {"workspace_path": str(p)})
+
+        _, m1 = asyncio.run(act(ws_a))
+        assert m1["ok"] is True
+        assert m1["created_new_config_file"] is False
+        assert m1["workspace_slug"] == "alpha"
+        tools1 = asyncio.run(app.list_tools())
+        # list_builds goes through closure — exercise it
+        async def lb():
+            return await app.call_tool("list_builds", {})
+
+        _b, builds_meta = asyncio.run(lb())
+        assert "b1" in builds_meta["result"]
+
+        _, m2 = asyncio.run(act(ws_b))
+        assert m2["workspace_slug"] == "beta"
+
+        async def lb2():
+            return await app.call_tool("list_builds", {})
+
+        _b2, builds_meta2 = asyncio.run(lb2())
+        assert "b2" in builds_meta2["result"]
+        assert app._squire_config.workspace_slug == "beta"  # type: ignore[attr-defined]
+
+    def test_activate_workspace_rejects_non_directory(self, tmp_path: Path) -> None:
+        f = tmp_path / "not_a_dir"
+        f.write_text("x", encoding="utf-8")
+        app = create_app(SquireConfig())
+
+        async def _call():
+            return await app.call_tool("activate_workspace", {"workspace_path": str(f)})
+
+        _blocks, meta = asyncio.run(_call())
+        assert meta["ok"] is False
+        assert meta["error"] == "path_is_not_a_directory"
 
     def test_resources_are_registered(self) -> None:
         app = create_app(SquireConfig())

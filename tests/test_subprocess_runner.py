@@ -2,6 +2,7 @@
 
 import asyncio
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -50,7 +51,20 @@ async def test_run_command_cancel() -> None:
         await task
 
 
-def test_resolve_working_dir_relative(tmp_path, monkeypatch) -> None:
-    monkeypatch.chdir(tmp_path)
-    p = resolve_working_dir("subdir")
-    assert p == (tmp_path / "subdir").resolve()
+def test_resolve_working_dir_relative(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    p = resolve_working_dir("subdir", root)
+    assert p == (root / "subdir").resolve()
+
+
+def test_resolve_working_dir_default_is_workspace_root(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    assert resolve_working_dir(None, root) == root
+    assert resolve_working_dir("", root) == root
+
+
+def test_resolve_working_dir_absolute(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    sub = (root / "a").resolve()
+    sub.mkdir()
+    assert resolve_working_dir(str(sub), root) == sub

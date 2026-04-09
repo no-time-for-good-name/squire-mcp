@@ -9,7 +9,7 @@ from pathlib import Path
 import psutil
 
 from squire_mcp.config import HealthCheck
-from squire_mcp.core.subprocess_runner import run_command
+from squire_mcp.core.subprocess_runner import resolve_working_dir, run_command
 
 
 def _disk_root() -> str:
@@ -31,8 +31,9 @@ def _process_running(name_fragment: str) -> bool:
 class HealthChecker:
     """Runs health checks and reports system status."""
 
-    def __init__(self, checks: list[HealthCheck]) -> None:
+    def __init__(self, checks: list[HealthCheck], workspace_root: Path) -> None:
         self._checks = {c.name: c for c in checks}
+        self._workspace_root = workspace_root
 
     async def check_health(self, check_name: str) -> dict[str, object]:
         """Run a specific health check."""
@@ -63,7 +64,7 @@ class HealthChecker:
                 "details": {},
                 "timestamp": ts,
             }
-        cwd = Path.cwd()
+        cwd = resolve_working_dir(spec.working_dir, self._workspace_root)
         try:
             code, output = await run_command(
                 list(spec.command),
